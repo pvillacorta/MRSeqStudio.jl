@@ -16,14 +16,222 @@ _Pick(path, field) = _Pick(Symbol(), path, field)
 function studio_panel(sequence::Observable{StudioSequence})
     chosen = Observable("")
     revision = Observable(0)
+    add_block = Observable(0)    #Aqui empiezo a tocar yo
+    block_edit = Observable("")   #guardar los cambios a los bloques
+    block_error = Observable("")   #guardar los errores a los bloques
+
+    on(add_block) do _
+        seq = sequence[]  # Obtenemos la secuencia actual
+
+        blocks = copy(seq.blocks)  # Copiamos los bloques existentes
+
+        nuevo = StudioSeqBlock(name="Block $(length(blocks) + 1)") #creo el nuevo bloque como una variable vacia
+
+        push!(blocks, nuevo)  # Añadimos un bloque general vacío
+
+        sequence[] = StudioSequence(seq.variables, blocks; description=seq.description)  # Actualizamos la secuencia
+    end
+
+    on(block_edit) do request
+        isempty(request) && return
+
+        try
+            key, value = split(request, '\x1e'; limit=2)
+            index_text, field = split(key, ":"; limit=2)
+
+            index = parse(Int, index_text)
+            seq = sequence[]
+            old = seq.blocks[index]
+
+            old isa StudioSeqBlock || return    #aqui declaramos las variables uqe se editan
+            parts = split(field, ":"; limit=2)  # Separamos el eje y el parámetro
+
+            axis = length(parts) == 2 ? parts[1] : ""
+            parameter = length(parts) == 2 ? parts[2] : ""
+
+            is_grad = axis in ("gx", "gy", "gz") && parameter in ("A", "T", "rise", "fall", "delay")
+
+            (field in ("name", "duration") || is_grad) || return
+
+            new_name = field == "name" ? value : old.name
+
+            new_duration = if field == "duration"
+                isempty(strip(value)) ? nothing : StudioScript(value)
+            else
+                old.duration
+            end
+
+            new_gx = old.gx
+            new_gy = old.gy
+            new_gz = old.gz
+            if is_grad
+                # Seleccionamos el gradiente que estamos modificando
+                gr = if axis == "gx"
+                    old.gx
+                elseif axis == "gy"
+                    old.gy
+                else
+                    old.gz
+                end
+
+                new_grad = StudioGrad(
+                    parameter == "A" ? value : gr.A.source,
+                    parameter == "T" ? value : gr.T.source,
+                    parameter == "rise" ? value : gr.rise.source,
+                    parameter == "fall" ? value : gr.fall.source,
+                    parameter == "delay" ? value : gr.delay.source
+                )
+                # Guardamos el nuevo gradiente en el eje correspondiente
+                if axis == "gx"
+                    new_gx = new_grad
+                elseif axis == "gy"
+                    new_gy = new_grad
+                else
+                    new_gz = new_grad
+                end
+            end
+
+            new_block = StudioSeqBlock(;
+                name = new_name,
+                duration = new_duration,
+                gx = new_gx,
+                gy = new_gy,
+                gz = new_gz,
+                rf = old.rf,
+                adc = old.adc
+            )
+
+            blocks = copy(seq.blocks)
+            blocks[index] = new_block
+
+            sequence[] = StudioSequence(
+                seq.variables,
+                blocks;
+                description=seq.description
+            )
+
+            block_error[] = ""
+
+        catch err
+            block_error[] = sprint(showerror, err)
+        end
+    end
+
+    #Aqui termino de tocar yo
+
     positions = Dict{String,Observable{Float64}}()
     body = map(sequence) do seq
         _body(seq, chosen, positions, revision)
     end
     script = map(sequence, chosen, revision) do seq, key, _
-        _script_view(seq, _decode_pick(key), positions)
+        pick = _decode_pick(key)
+
+        if pick !== nothing &&
+            pick.field === :general &&
+            length(pick.path) == 1
+
+            _general_block_editor(seq, pick.path[1], block_edit)
+
+        else
+            _script_view(seq, pick, positions)
+        end
     end
-    return DOM.div(body, script; class="p-3 koma-studio")
+
+    add_button = DOM.button(
+        "+ Añadir bloque general";
+        type="button",
+        class="btn btn-primary btn-sm mb-3",
+        onclick=js"event => { event.preventDefault(); $(add_block).notify($(add_block).value + 1); }",
+    )
+
+    feedback = map(block_error) do message
+        isempty(message) ? DOM.span() : DOM.p(message; class="text-danger")
+    end
+    editor_scroll = DOM.div(script; style = "max-height: 55vh; overflow-y: auto; padding-right: 8px;")
+    return DOM.div(add_button, body, editor_scroll, feedback; class="p-3 koma-studio")
+end
+
+function _general_block_editor(seq, index, block_edit)   #funcion mia
+
+    block = seq.blocks[index]
+
+    block isa StudioSeqBlock ||
+        return DOM.p("No es un bloque de secuencia")
+
+    name_key = "$index:name"
+    duration_key = "$index:duration"
+
+    return DOM.div(
+        DOM.h3("Propiedades generales"; class="h6 mt-3"),
+        DOM.label("Nombre del bloque"),
+        DOM.input(;
+            type="text",
+            value=block.name,
+            class="form-control form-control-sm mb-2",
+            onchange=js"""event => {
+                $(block_edit).notify(
+                    $(name_key) + String.fromCharCode(30) + event.target.value
+                );
+            }"""
+        ),
+        DOM.label("Duración (s)"),
+        DOM.input(;
+            type="text",
+            value=block.duration === nothing ? "" : block.duration.source,
+            placeholder="Automática",
+            class="form-control form-control-sm mb-2",
+            onchange=js"""event => {
+                $(block_edit).notify(
+                    $(duration_key) + String.fromCharCode(30) + event.target.value
+                );
+            }"""
+        ),
+        DOM.small(
+            "Pulsa Enter o sal del campo para aplicar los cambios.";
+            class="text-secondary"
+        ),
+
+        _gradient_editor(block.gx, index, "gx", block_edit),
+        _gradient_editor(block.gy, index, "gy", block_edit),
+        _gradient_editor(block.gz, index, "gz", block_edit)
+    )
+end
+
+function _gradient_editor(grad::StudioGrad, index, axis, block_edit)
+
+    fields = [
+        ("Amplitud A (T/m)", "A", grad.A.source),
+        ("Duración T (s)", "T", grad.T.source),
+        ("Subida (s)", "rise", grad.rise.source),
+        ("Bajada (s)", "fall", grad.fall.source),
+        ("Retraso (s)", "delay", grad.delay.source)
+    ]
+
+    controls = map(fields) do (label, parameter, current)
+
+        key = "$index:$axis:$parameter"
+
+        DOM.div(
+            DOM.label(label),
+
+            DOM.input(;
+                type="text",
+                value=current,
+                class="form-control form-control-sm mb-2",
+
+                onchange=js"""event => {
+                    $(block_edit).notify(
+                        $(key) + String.fromCharCode(30) + event.target.value
+                    );
+                }"""
+            )
+        )
+    end
+
+    return DOM.div(
+        DOM.h4("Gradiente $(uppercasefirst(axis))"; class="h6 mt-3"),
+        controls...
+    )
 end
 
 function _body(seq::StudioSequence, chosen, positions, revision)
@@ -65,8 +273,8 @@ function _pick_button(label, pick::_Pick, chosen)
 end
 
 _encode_pick(pick::_Pick) = pick.variable === Symbol() ?
-    "field:$(join(pick.path, '.')),$(pick.field)" :
-    "var:$(pick.variable)"
+                            "field:$(join(pick.path, '.')),$(pick.field)" :
+                            "var:$(pick.variable)"
 
 function _decode_pick(key::AbstractString)
     isempty(key) && return nothing
@@ -89,7 +297,9 @@ end
 
 function _node(block::StudioSeqBlock, path, chosen, positions, revision, env)
     label = isempty(block.name) ? "block" : block.name
-    return DOM.li(label, " ", _events(block, path, chosen))
+    #Toco aqui para que recoja el nombre como un boton
+    return DOM.li(_pick_button(label, _Pick(path, :general), chosen), " ", _events(block, path, chosen))
+
 end
 
 function _node(loop::StudioLoop, path, chosen, positions, revision, env)
